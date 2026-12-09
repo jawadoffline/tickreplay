@@ -8,16 +8,19 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.regex.Pattern;
 
 public final class TickReplay {
     private static final String HEADER = "timestamp_ms,symbol,price,quantity";
+    private static final byte[] CSV_HEADER = (HEADER + "\n").getBytes(StandardCharsets.US_ASCII);
     private static final String USAGE = """
             Usage: java TickReplay.java [--speed <multiplier|max>] [--report]
                                         [--flush-each] [--discard] [--max-lag-ms <integer>] <trades.csv>
                    java TickReplay.java inspect <trades.csv>""";
     private static final int MAX_LINE_LENGTH = 4096;
     private static final int OUTPUT_BATCH_SIZE = 64 * 1024;
+    private static final int READ_AHEAD_BATCHES = 32;
     private static final Pattern INTEGER = Pattern.compile("[0-9]+");
     private static final Pattern SPEED = Pattern.compile("[0-9]{1,9}(?:\\.[0-9]{1,9})?");
     private static final byte SYMBOL_PUNCTUATION = 1;
@@ -139,6 +142,10 @@ public final class TickReplay {
     private static void replay(CsvInput input, PrintStream output, Settings settings, ReplayStats stats)
             throws IOException, InterruptedException {
         BigDecimal speed = settings.speed();
+        if (speed != null && !settings.discard() && !settings.flushEach()) {
+            replayWithReadAhead(input, output, speed, stats);
+            return;
+        }
         long startedAt = 0;
         long target = 0;
         var batch = new OutputBatch(output, settings, stats);
@@ -146,7 +153,7 @@ public final class TickReplay {
             while (input.next()) {
                 if (input.line == 2) {
                     if (!settings.discard()) {
-                        writeLine(output, HEADER);
+                        writeBytes(output, CSV_HEADER, CSV_HEADER.length);
                     }
                     if (speed != null) {
                         startedAt = System.nanoTime();
@@ -178,7 +185,7 @@ public final class TickReplay {
         }
         batch.flush(startedAt, target);
         if (input.line == 1 && !settings.discard()) {
-            writeLine(output, HEADER);
+            writeBytes(output, CSV_HEADER, CSV_HEADER.length);
         }
     }
 
@@ -186,7 +193,8 @@ public final class TickReplay {
         private final PrintStream output;
         private final ReplayStats stats;
         private final boolean flushEach;
-        private final StringBuilder pending;
+        private final byte[] pending;
+        private int size;
         private long firstLine;
         private int rows;
 
@@ -194,19 +202,20 @@ public final class TickReplay {
             this.output = output;
             this.stats = stats;
             this.flushEach = settings.flushEach();
-            this.pending = new StringBuilder(settings.discard() ? 0 : flushEach ? 128 : OUTPUT_BATCH_SIZE);
+            int capacity = flushEach ? MAX_LINE_LENGTH + 1 : OUTPUT_BATCH_SIZE;
+            this.pending = new byte[settings.discard() ? 0 : capacity];
         }
 
         void add(char[] row, int start, int length, long line, long playbackStarted, long target)
                 throws IOException {
-            // Validated rows are ASCII, so the character limit also bounds bytes on stdout.
-            if (pending.length() + length + 1 > OUTPUT_BATCH_SIZE) {
+            if (size + length + 1 > pending.length) {
                 flush(playbackStarted, target);
             }
             if (rows == 0) {
                 firstLine = line;
             }
-            pending.append(row, start, length).append('\n');
+            // Validation already guarantees ASCII. Copy once and send bytes directly to stdout.
+            size = copyAsciiLine(row, start, length, pending, size);
             rows++;
             if (flushEach) {
                 flush(playbackStarted, target);
@@ -217,17 +226,131 @@ public final class TickReplay {
             if (rows == 0) {
                 return;
             }
-            String text = pending.toString();
+            int bytes = size;
             int emitted = rows;
             // Clear before writing so a failed write is never retried on an unknown partial prefix.
-            pending.setLength(0);
+            size = 0;
             rows = 0;
-            long writeStarted = stats == null ? 0 : System.nanoTime();
-            write(output, text);
-            if (stats != null) {
-                long finished = System.nanoTime();
-                stats.recordFlush(firstLine, emitted, playbackStarted, target, writeStarted, finished);
+            emitBatch(output, stats, pending, bytes, firstLine, emitted, playbackStarted, target);
+        }
+    }
+
+    private static void replayWithReadAhead(CsvInput input, PrintStream output, BigDecimal speed, ReplayStats stats)
+            throws IOException, InterruptedException {
+        var readAhead = new ReadAhead(input);
+        Thread reader = Thread.ofPlatform().daemon().name("tickreplay-reader").start(readAhead::run);
+        try {
+            long firstTimestamp = 0;
+            long previousTimestamp = 0;
+            long startedAt = 0;
+            long target = 0;
+            boolean headerWritten = false;
+            for (Chunk chunk; (chunk = readAhead.ready.take()) != ReadAhead.END; ) {
+                if (!headerWritten) {
+                    writeBytes(output, CSV_HEADER, CSV_HEADER.length);
+                    headerWritten = true;
+                    firstTimestamp = chunk.timestamp;
+                    previousTimestamp = chunk.timestamp;
+                    startedAt = System.nanoTime();
+                }
+                if (chunk.timestamp != previousTimestamp) {
+                    try {
+                        target = offsetNanos(chunk.timestamp - firstTimestamp, speed);
+                    } catch (ArithmeticException error) {
+                        throw lineError(chunk.line, "replay delay is out of range at this speed");
+                    }
+                    waitUntil(startedAt, target);
+                    previousTimestamp = chunk.timestamp;
+                }
+                emitBatch(output, stats, chunk.bytes, chunk.size, chunk.line, chunk.rows, startedAt, target);
+                readAhead.free.add(chunk);
             }
+            if (readAhead.failure != null) throw readAhead.failure;
+            if (!headerWritten) writeBytes(output, CSV_HEADER, CSV_HEADER.length);
+        } finally {
+            reader.interrupt();
+            reader.join();
+        }
+    }
+
+    private static final class Chunk {
+        private final byte[] bytes;
+        private long timestamp;
+        private long line;
+        private int size;
+        private int rows;
+
+        Chunk(int capacity) {
+            bytes = new byte[capacity];
+        }
+    }
+
+    /** The reader owns a chunk until it queues it. The writer returns it only after flushing. */
+    private static final class ReadAhead {
+        private static final Chunk END = new Chunk(0);
+        private final CsvInput input;
+        private final ArrayBlockingQueue<Chunk> free = new ArrayBlockingQueue<>(READ_AHEAD_BATCHES);
+        private final ArrayBlockingQueue<Chunk> ready = new ArrayBlockingQueue<>(READ_AHEAD_BATCHES + 1);
+        private IOException failure; // Published by adding END to ready.
+
+        ReadAhead(CsvInput input) {
+            this.input = input;
+            for (int i = 0; i < READ_AHEAD_BATCHES; i++) free.add(new Chunk(OUTPUT_BATCH_SIZE));
+        }
+
+        void run() {
+            try {
+                fill();
+            } catch (InterruptedException cancelled) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        private void fill() throws InterruptedException {
+            Chunk chunk = nextChunk();
+            try {
+                while (input.next()) {
+                    if (chunk.rows != 0 && (chunk.timestamp != input.timestamp
+                            || chunk.size + input.rowLength + 1 > chunk.bytes.length)) {
+                        ready.add(chunk);
+                        chunk = nextChunk();
+                    }
+                    if (chunk.rows == 0) {
+                        chunk.timestamp = input.timestamp;
+                        chunk.line = input.line;
+                    }
+                    chunk.size = copyAsciiLine(input.row, input.rowStart, input.rowLength, chunk.bytes, chunk.size);
+                    chunk.rows++;
+                }
+            } catch (IOException error) {
+                failure = error;
+            } catch (RuntimeException error) {
+                failure = new IOException("read-ahead failed", error);
+            }
+            if (chunk.rows != 0) ready.add(chunk);
+            ready.add(END);
+        }
+
+        private Chunk nextChunk() throws InterruptedException {
+            Chunk chunk = free.take();
+            chunk.size = 0;
+            chunk.rows = 0;
+            return chunk;
+        }
+    }
+
+    private static int copyAsciiLine(char[] row, int start, int length, byte[] bytes, int offset) {
+        for (int i = 0; i < length; i++) bytes[offset + i] = (byte) row[start + i];
+        bytes[offset + length] = '\n';
+        return offset + length + 1;
+    }
+
+    private static void emitBatch(PrintStream output, ReplayStats stats, byte[] bytes, int size, long firstLine,
+                                  int rows, long playbackStarted, long target) throws IOException {
+        long writeStarted = stats == null ? 0 : System.nanoTime();
+        writeBytes(output, bytes, size);
+        if (stats != null) {
+            stats.recordFlush(firstLine, rows, playbackStarted, target, writeStarted, System.nanoTime());
         }
     }
 
@@ -279,6 +402,7 @@ public final class TickReplay {
         private final Reader reader;
         private final char[] buffer = new char[16384];
         private final char[] splitRow = new char[MAX_LINE_LENGTH];
+        private final int[] commas = new int[3];
         private int position;
         private int limit;
         private boolean afterCarriageReturn;
@@ -286,6 +410,7 @@ public final class TickReplay {
         private char[] row;
         private int rowStart;
         private int rowLength;
+        private int commaCount;
         private long timestamp;
         private long firstTimestamp;
         private long previousTimestamp;
@@ -315,7 +440,10 @@ public final class TickReplay {
             }
             line++;
             previousTimestamp = timestamp;
-            timestamp = readTrade(row, rowStart, rowStart + rowLength, line);
+            if (commaCount != commas.length) {
+                throw lineError(line, "expected four comma-separated fields");
+            }
+            timestamp = readTrade(row, rowStart, rowStart + rowLength, commas, line);
             if (line == 2) {
                 firstTimestamp = timestamp;
                 previousTimestamp = timestamp;
@@ -331,6 +459,7 @@ public final class TickReplay {
          */
         private int readLine(long number) throws IOException {
             int copied = 0;
+            commaCount = 0;
             while (true) {
                 if (position == limit) {
                     limit = reader.read(buffer);
@@ -350,7 +479,13 @@ public final class TickReplay {
                     }
                 }
                 int start = position;
-                while (position < limit && buffer[position] != '\n' && buffer[position] != '\r') {
+                while (position < limit) {
+                    char next = buffer[position];
+                    if (next == '\n' || next == '\r') break;
+                    if (next == ',') {
+                        if (commaCount < commas.length) commas[commaCount] = copied + position - start;
+                        commaCount++;
+                    }
                     position++;
                 }
                 int length = position - start;
@@ -465,13 +600,10 @@ public final class TickReplay {
         }
     }
 
-    private static long readTrade(char[] row, int start, int end, long line) throws IOException {
-        int symbolStart = commaOrEnd(row, start, end) + 1;
-        int priceStart = commaOrEnd(row, symbolStart, end) + 1;
-        int quantityStart = commaOrEnd(row, priceStart, end) + 1;
-        if (quantityStart > end || commaOrEnd(row, quantityStart, end) != end) {
-            throw lineError(line, "expected four comma-separated fields");
-        }
+    private static long readTrade(char[] row, int start, int end, int[] commas, long line) throws IOException {
+        int symbolStart = start + commas[0] + 1;
+        int priceStart = start + commas[1] + 1;
+        int quantityStart = start + commas[2] + 1;
         long timestamp = readInteger(row, start, symbolStart - 1, line, "timestamp_ms");
         if (!validSymbol(row, symbolStart, priceStart - 1)) {
             throw lineError(line, "invalid symbol");
@@ -483,13 +615,6 @@ public final class TickReplay {
             throw lineError(line, "quantity must be a positive integer");
         }
         return timestamp;
-    }
-
-    private static int commaOrEnd(char[] row, int start, int end) {
-        for (int index = start; index < end; index++) {
-            if (row[index] == ',') return index;
-        }
-        return end;
     }
 
     private static boolean validSymbol(char[] row, int start, int end) {
@@ -539,12 +664,14 @@ public final class TickReplay {
         }
         long value = 0;
         boolean overflow = false;
+        boolean needsRangeCheck = end - start >= 19;
         for (int index = start; index < end; index++) {
             int digit = row[index] - '0';
             if (digit < 0 || digit > 9) {
                 throw lineError(line, field + " must be an unsigned decimal integer");
             }
-            if (value > Long.MAX_VALUE / 10 || (value == Long.MAX_VALUE / 10 && digit > Long.MAX_VALUE % 10)) {
+            if (needsRangeCheck && (value > Long.MAX_VALUE / 10
+                    || (value == Long.MAX_VALUE / 10 && digit > Long.MAX_VALUE % 10))) {
                 overflow = true;
             } else if (!overflow) {
                 value = value * 10 + digit;
@@ -572,11 +699,16 @@ public final class TickReplay {
     }
 
     private static void writeLine(PrintStream output, String row) throws IOException {
-        write(output, row + "\n");
+        output.print(row + "\n");
+        checkOutput(output);
     }
 
-    private static void write(PrintStream output, String text) throws IOException {
-        output.print(text);
+    private static void writeBytes(PrintStream output, byte[] bytes, int length) throws IOException {
+        output.write(bytes, 0, length);
+        checkOutput(output);
+    }
+
+    private static void checkOutput(PrintStream output) throws IOException {
         if (output.checkError()) {
             throw new IOException("could not write replay output");
         }

@@ -41,7 +41,7 @@ public final class TickReplayTest {
         check(unpacedResult.status == 0 && unpaced.writes.equals(List.of(HEADER, FIRST + SECOND + third)),
                 "unpaced batches can include more than one timestamp");
         var large = new TracingOutput();
-        String largeBurst = FIRST.repeat(5000);
+        String largeBurst = FIRST.repeat(80_000);
         Result largeResult = run(HEADER + largeBurst, large, "--report");
         check(largeResult.status == 0 && large.writes.size() > 2
                 && large.writes.stream().allMatch(chunk -> chunk.length() <= 64 * 1024 && chunk.endsWith("\n"))
@@ -52,6 +52,10 @@ public final class TickReplayTest {
         Result unordered = run(HEADER + FIRST + "0,DEMO-A,1,1\n", "--speed", "max");
         check(unordered.status == 1 && unordered.out.equals(HEADER + FIRST)
                 && unordered.err.contains("line 3: timestamp"), "out-of-order input");
+        Result aheadFailure = run(HEADER + FIRST + SECOND + "1760000000000,X,0,1\n", "--report");
+        check(aheadFailure.status == 1 && aheadFailure.out.equals(HEADER + FIRST + SECOND)
+                && aheadFailure.err.contains("line 4: price") && !aheadFailure.err.contains("schema_version"),
+                "paced read-ahead flushes the valid prefix before reporting an invalid row");
         Result malformed = run(HEADER + "0,DEMO-A,0,1\n", "--speed", "max");
         check(malformed.status == 1 && malformed.out.isEmpty()
                 && malformed.err.contains("line 2: price"), "invalid first row");
@@ -94,13 +98,21 @@ public final class TickReplayTest {
         check(emptyInspect.status == 0 && emptyInspect.out.contains("\"first_timestamp_ms\":null"),
                 "empty profile has no first timestamp");
         String boundaryRow = "0,X,1,1\r\n";
-        String boundaryInput = HEADER + boundaryRow.repeat(1800) + "0,X,2,1";
+        String boundaryInput = HEADER + boundaryRow.repeat(2000) + "0,X,2,1";
         Result splitBuffer = inspect(boundaryInput);
-        check(splitBuffer.status == 0 && splitBuffer.out.contains("\"rows\":1801"),
+        check(splitBuffer.status == 0 && splitBuffer.out.contains("\"rows\":2001"),
                 "rows continue across input buffers");
         Result splitReplay = run(boundaryInput, "--speed", "max");
         check(splitReplay.status == 0 && splitReplay.out.equals(boundaryInput.replace("\r\n", "\n") + "\n"),
                 "replay copies split rows and an unterminated final row");
+        int nearBoundary = (16384 - HEADER.length() - 8) / boundaryRow.length();
+        String separatorPrefix = HEADER + boundaryRow.repeat(nearBoundary) + "0,X," + "1".repeat(32) + ",1";
+        Result splitValid = run(separatorPrefix, "--speed", "max");
+        check(splitValid.status == 0 && splitValid.out.equals(separatorPrefix.replace("\r\n", "\n") + "\n"),
+                "field separators on both sides of a refill");
+        Result splitSeparators = run(separatorPrefix + ",2", "--speed", "max");
+        check(splitSeparators.status == 1 && splitSeparators.err.contains("expected four comma-separated fields"),
+                "extra field after buffer refill");
         String lineEndsAtBuffer = "0,X," + "1".repeat(4045) + ",1\r\n";
         // Place the CR at the end of the first 16 KiB reader chunk.
         int finalPriceDigits = 16384 - HEADER.length() - 4 * lineEndsAtBuffer.length() - 7;
@@ -146,6 +158,21 @@ public final class TickReplayTest {
         }, "--report");
         check(brokenPipe.status == 1 && brokenPipe.err.contains("could not write replay output"),
                 "closed consumer reports a write failure");
+        int[] writes = {0};
+        Result failedBatch = run(HEADER + largeBurst, new OutputStream() {
+            @Override
+            public void write(int value) {
+                throw new AssertionError("expected one write per batch");
+            }
+
+            @Override
+            public void write(byte[] bytes, int offset, int length) throws IOException {
+                if (++writes[0] == 2) throw new IOException("closed after header");
+            }
+        }, "--report");
+        check(failedBatch.status == 1 && writes[0] == 2
+                && failedBatch.err.contains("could not write replay output")
+                && !failedBatch.err.contains("schema_version"), "failed batch is not retried");
 
         System.out.println("All TickReplay checks passed.");
     }
@@ -199,8 +226,8 @@ public final class TickReplayTest {
         }
 
         @Override
-        public void print(String value) {
-            writes.add(value);
+        public void write(byte[] bytes, int offset, int length) {
+            writes.add(new String(bytes, offset, length, StandardCharsets.US_ASCII));
         }
     }
 }

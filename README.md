@@ -14,7 +14,9 @@ java TickReplay.java --speed max examples/trades.csv
 
 The default uses the recorded timing. `4` plays four times as fast, `0.5` plays at half speed, and `max` removes intentional delays. The sample contains synthetic trades with a burst, a shared timestamp, and a pause.
 
-TickReplay writes the CSV header and trades to standard output. It buffers up to 64 KiB of trade rows to reduce pipe writes. Paced replay flushes each timestamp group before waiting for the next one. Unpaced replay can batch rows across timestamps. Both modes flush the final batch at EOF. Use `--flush-each` to flush every trade as soon as it is processed.
+TickReplay writes the CSV header and trades as ASCII bytes to standard output. It buffers up to 64 KiB of trade rows to reduce pipe writes. Paced replay flushes each timestamp group before waiting for the next one. Unpaced replay can batch rows across timestamps. Both modes flush the final batch at EOF. Use `--flush-each` to flush every trade as soon as it is processed.
+
+Paced buffered replay can validate and prepare later trades while an earlier batch is waiting or writing. Read-ahead uses 32 reusable buffers with a combined capacity of 2 MiB. `--flush-each`, `--discard`, and unpaced replay read directly without a background reader.
 
 Pipe the stream to a consumer that reads the same schema from standard input.
 
@@ -22,7 +24,7 @@ Pipe the stream to a consumer that reads the same schema from standard input.
 java TickReplay.java --speed 2 examples/trades.csv | your-consumer
 ```
 
-Playback starts as soon as the first trade has been validated and the header has been written. Later trades are scheduled relative to that start using a monotonic clock. A slow consumer or OS scheduling can delay delivery. Equal timestamps keep their input order in every mode.
+Playback starts when the first trade or batch is ready and the header has been written. Later trades are scheduled relative to that start using a monotonic clock. A slow consumer or OS scheduling can delay delivery. Equal timestamps keep their input order in every mode.
 
 ## Investigate a replay that falls behind
 
