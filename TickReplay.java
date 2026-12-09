@@ -16,11 +16,14 @@ public final class TickReplay {
     private static final byte[] CSV_HEADER = (HEADER + "\n").getBytes(StandardCharsets.US_ASCII);
     private static final String USAGE = """
             Usage: java TickReplay.java [--speed <multiplier|max>] [--report]
-                                        [--flush-each] [--discard] [--max-lag-ms <integer>] <trades.csv>
+                                        [--flush-each] [--discard] [--max-lag-ms <integer>]
+                                        [--read-ahead-mib <1-64>] <trades.csv>
                    java TickReplay.java inspect <trades.csv>""";
     private static final int MAX_LINE_LENGTH = 4096;
     private static final int OUTPUT_BATCH_SIZE = 64 * 1024;
-    private static final int READ_AHEAD_BATCHES = 32;
+    private static final int DEFAULT_READ_AHEAD_MIB = 2;
+    private static final int MAX_READ_AHEAD_MIB = 64;
+    private static final int BATCHES_PER_MIB = (1024 * 1024) / OUTPUT_BATCH_SIZE;
     private static final Pattern INTEGER = Pattern.compile("[0-9]+");
     private static final Pattern SPEED = Pattern.compile("[0-9]{1,9}(?:\\.[0-9]{1,9})?");
     private static final byte SYMBOL_PUNCTUATION = 1;
@@ -84,6 +87,7 @@ public final class TickReplay {
         boolean report = false;
         boolean discard = false;
         boolean flushEach = false;
+        int requestedReadAheadMiB = 0;
         long budgetNanos = -1;
         Path path = null;
         for (int index = 0; index < args.length; index++) {
@@ -93,6 +97,7 @@ public final class TickReplay {
                 case "--report" -> report = true;
                 case "--discard" -> discard = true;
                 case "--flush-each" -> flushEach = true;
+                case "--read-ahead-mib" -> requestedReadAheadMiB = parseReadAhead(optionValue(args, ++index, arg));
                 case "--max-lag-ms" -> budgetNanos = parseBudget(optionValue(args, ++index, arg));
                 default -> {
                     if (arg.startsWith("-") || path != null) {
@@ -108,7 +113,13 @@ public final class TickReplay {
         if (speed == null && budgetNanos >= 0) {
             throw new IllegalArgumentException("--max-lag-ms requires paced replay");
         }
-        return new Settings(path, speed, report, discard, flushEach, budgetNanos);
+        boolean canReadAhead = speed != null && !discard && !flushEach;
+        if (!canReadAhead && requestedReadAheadMiB != 0) {
+            throw new IllegalArgumentException("--read-ahead-mib requires paced buffered replay");
+        }
+        int readAheadMiB = 0;
+        if (canReadAhead) readAheadMiB = requestedReadAheadMiB == 0 ? DEFAULT_READ_AHEAD_MIB : requestedReadAheadMiB;
+        return new Settings(path, speed, report, discard, flushEach, budgetNanos, readAheadMiB);
     }
 
     private static String optionValue(String[] args, int index, String option) {
@@ -139,11 +150,23 @@ public final class TickReplay {
         throw new IllegalArgumentException("--max-lag-ms must be a nonnegative integer");
     }
 
+    private static int parseReadAhead(String value) {
+        try {
+            if (INTEGER.matcher(value).matches()) {
+                int mib = Integer.parseInt(value);
+                if (mib >= 1 && mib <= MAX_READ_AHEAD_MIB) return mib;
+            }
+        } catch (NumberFormatException outOfRange) {
+            // All malformed sizes use the same diagnostic.
+        }
+        throw new IllegalArgumentException("--read-ahead-mib must be an integer from 1 to " + MAX_READ_AHEAD_MIB);
+    }
+
     private static void replay(CsvInput input, PrintStream output, Settings settings, ReplayStats stats)
             throws IOException, InterruptedException {
         BigDecimal speed = settings.speed();
-        if (speed != null && !settings.discard() && !settings.flushEach()) {
-            replayWithReadAhead(input, output, speed, stats);
+        if (settings.readAheadMiB() != 0) {
+            replayWithReadAhead(input, output, speed, stats, settings.readAheadMiB() * BATCHES_PER_MIB);
             return;
         }
         long startedAt = 0;
@@ -235,9 +258,10 @@ public final class TickReplay {
         }
     }
 
-    private static void replayWithReadAhead(CsvInput input, PrintStream output, BigDecimal speed, ReplayStats stats)
+    private static void replayWithReadAhead(CsvInput input, PrintStream output, BigDecimal speed, ReplayStats stats,
+                                            int batches)
             throws IOException, InterruptedException {
-        var readAhead = new ReadAhead(input);
+        var readAhead = new ReadAhead(input, batches);
         Thread reader = Thread.ofPlatform().daemon().name("tickreplay-reader").start(readAhead::run);
         try {
             long firstTimestamp = 0;
@@ -289,13 +313,15 @@ public final class TickReplay {
     private static final class ReadAhead {
         private static final Chunk END = new Chunk(0);
         private final CsvInput input;
-        private final ArrayBlockingQueue<Chunk> free = new ArrayBlockingQueue<>(READ_AHEAD_BATCHES);
-        private final ArrayBlockingQueue<Chunk> ready = new ArrayBlockingQueue<>(READ_AHEAD_BATCHES + 1);
+        private final ArrayBlockingQueue<Chunk> free;
+        private final ArrayBlockingQueue<Chunk> ready;
         private IOException failure; // Published by adding END to ready.
 
-        ReadAhead(CsvInput input) {
+        ReadAhead(CsvInput input, int batches) {
             this.input = input;
-            for (int i = 0; i < READ_AHEAD_BATCHES; i++) free.add(new Chunk(OUTPUT_BATCH_SIZE));
+            this.free = new ArrayBlockingQueue<>(batches);
+            this.ready = new ArrayBlockingQueue<>(batches + 1);
+            for (int i = 0; i < batches; i++) free.add(new Chunk(OUTPUT_BATCH_SIZE));
         }
 
         void run() {
@@ -551,10 +577,10 @@ public final class TickReplay {
             String flushMode = settings.discard() ? "discard" : settings.flushEach() ? "each" : "buffered";
             return """
                     {"schema_version":2,"rows":%d,"speed":"%s","discard":%s,"elapsed_ns":%d,\
-                    "flush_mode":"%s","output_flushes":%d,\
+                    "flush_mode":"%s","output_flushes":%d,"read_ahead_mib":%d,\
                     "lag_budget_ns":%s,"rows_over_budget":%s,"schedule_lag":%s,"output_write":%s}"""
                     .formatted(rows, speed, settings.discard(), System.nanoTime() - startedAt,
-                            flushMode, writes.count,
+                            flushMode, writes.count, settings.readAheadMiB(),
                             settings.budgetNanos() < 0 ? "null" : settings.budgetNanos(),
                             settings.budgetNanos() < 0 ? "null" : overBudget,
                             settings.speed() == null ? "null" : lag.json(),
@@ -719,7 +745,7 @@ public final class TickReplay {
     }
 
     private record Settings(Path path, BigDecimal speed, boolean report, boolean discard, boolean flushEach,
-                            long budgetNanos) {
+                            long budgetNanos, int readAheadMiB) {
         boolean instrumented() {
             return report || budgetNanos >= 0;
         }

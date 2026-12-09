@@ -16,7 +16,7 @@ The default uses the recorded timing. `4` plays four times as fast, `0.5` plays 
 
 TickReplay writes the CSV header and trades as ASCII bytes to standard output. It buffers up to 64 KiB of trade rows to reduce pipe writes. Paced replay flushes each timestamp group before waiting for the next one. Unpaced replay can batch rows across timestamps. Both modes flush the final batch at EOF. Use `--flush-each` to flush every trade as soon as it is processed.
 
-Paced buffered replay can validate and prepare later trades while an earlier batch is waiting or writing. Read-ahead uses 32 reusable buffers with a combined capacity of 2 MiB. `--flush-each`, `--discard`, and unpaced replay read directly without a background reader.
+Paced buffered replay can validate and prepare later trades while an earlier batch is waiting or writing. Read-ahead defaults to 2 MiB of reusable batch buffers. For wide bursts, pass `--read-ahead-mib 16` to prepare more of the next burst in advance. The option accepts 1–64 MiB of batch storage in paced buffered mode. `--flush-each`, `--discard`, and unpaced replay read directly without a background reader.
 
 Pipe the stream to a consumer that reads the same schema from standard input.
 
@@ -58,6 +58,7 @@ Playback starts when the first trade or batch is ready and the header has been w
 | --- | --- |
 | `rows`, `elapsed_ns` | Trades processed and replay wall time from the start of the scan to the end of the last write. |
 | `flush_mode`, `output_flushes` | Output policy and number of trade batches flushed. The CSV header is excluded. |
+| `read_ahead_mib` | Reusable read-ahead batch storage in MiB. A value of zero indicates a mode that reads directly. |
 | `schedule_lag` | Delay past the scheduled time, counted once per trade at its batch's flush completion. With `--discard`, this samples immediately after waiting. Unpaced playback reports `null`. |
 | `output_write` | Time spent writing and flushing one batch to standard output, including library and OS buffering effects. With `--discard`, this reports `null`. |
 | `lag_budget_ns`, `rows_over_budget` | The configured lag ceiling and the exact count of trades above it. Both report `null` when no ceiling is configured. |

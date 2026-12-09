@@ -29,8 +29,12 @@ public final class TickReplayTest {
         Result groupedResult = run(HEADER + FIRST + SECOND + third, grouped, "--report");
         check(groupedResult.status == 0 && grouped.writes.equals(List.of(HEADER, FIRST + SECOND, third))
                 && groupedResult.err.contains("\"schema_version\":2")
-                && groupedResult.err.contains("\"flush_mode\":\"buffered\",\"output_flushes\":2"),
+                && groupedResult.err.contains("\"flush_mode\":\"buffered\",\"output_flushes\":2,\"read_ahead_mib\":2"),
                 "paced replay flushes before the next timestamp and at EOF");
+        Result largerWindow = run(HEADER + FIRST + SECOND + third, "--report", "--read-ahead-mib", "16");
+        check(largerWindow.status == 0 && largerWindow.out.equals(HEADER + FIRST + SECOND + third)
+                && largerWindow.err.contains("\"output_flushes\":2,\"read_ahead_mib\":16"),
+                "read-ahead budget only changes capacity");
         var immediate = new TracingOutput();
         Result immediateResult = run(HEADER + FIRST + SECOND + third, immediate, "--report", "--flush-each");
         check(immediateResult.status == 0 && immediate.writes.equals(List.of(HEADER, FIRST, SECOND, third))
@@ -86,6 +90,16 @@ public final class TickReplayTest {
                 && badSpeed.err.contains("positive decimal multiplier"), "zero speed");
         check(run(HEADER + FIRST, "--speed", "max", "--max-lag-ms", "5").status == 2,
                 "unpaced playback has no lag budget");
+        for (String size : new String[]{"0", "65", "-1", "2.5", "99999999999999"}) {
+            check(run(HEADER, "--read-ahead-mib", size).status == 2, "invalid read-ahead budget " + size);
+        }
+        for (String[] flags : new String[][]{{"--speed", "max"}, {"--discard"}, {"--flush-each"}}) {
+            var options = new ArrayList<>(List.of(flags));
+            options.addAll(List.of("--read-ahead-mib", "16"));
+            Result incompatible = run(HEADER, options.toArray(String[]::new));
+            check(incompatible.status == 2 && incompatible.err.contains("requires paced buffered replay"),
+                    "read-ahead only applies to paced buffered replay");
+        }
         Result inspect = inspect(HEADER + "0,DEMO-A,1,1\r\n"
                 + "5,DEMO-A,1,1\r\n5,DEMO-A,1,1\r\n1000,DEMO-A,1,1");
         check(inspect.status == 0 && inspect.err.isEmpty() && inspect.out.equals(
