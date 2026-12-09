@@ -20,6 +20,9 @@ public final class TickReplay {
     private static final int OUTPUT_BATCH_SIZE = 64 * 1024;
     private static final Pattern INTEGER = Pattern.compile("[0-9]+");
     private static final Pattern SPEED = Pattern.compile("[0-9]{1,9}(?:\\.[0-9]{1,9})?");
+    private static final byte SYMBOL_PUNCTUATION = 1;
+    private static final byte SYMBOL_ALPHANUMERIC = 2;
+    private static final byte[] SYMBOL_KIND = symbolKinds();
 
     public static void main(String[] args) {
         int status = run(args, System.out, System.err);
@@ -159,7 +162,7 @@ public final class TickReplay {
                     waitUntil(startedAt, target);
                 }
                 if (!settings.discard()) {
-                    batch.add(input.row, input.line, startedAt, target);
+                    batch.add(input.row, input.rowStart, input.rowLength, input.line, startedAt, target);
                 } else if (stats != null) {
                     stats.recordTrades(input.line, 1, startedAt, target, System.nanoTime());
                 }
@@ -194,15 +197,16 @@ public final class TickReplay {
             this.pending = new StringBuilder(settings.discard() ? 0 : flushEach ? 128 : OUTPUT_BATCH_SIZE);
         }
 
-        void add(String row, long line, long playbackStarted, long target) throws IOException {
+        void add(char[] row, int start, int length, long line, long playbackStarted, long target)
+                throws IOException {
             // Validated rows are ASCII, so the character limit also bounds bytes on stdout.
-            if (pending.length() + row.length() + 1 > OUTPUT_BATCH_SIZE) {
+            if (pending.length() + length + 1 > OUTPUT_BATCH_SIZE) {
                 flush(playbackStarted, target);
             }
             if (rows == 0) {
                 firstLine = line;
             }
-            pending.append(row).append('\n');
+            pending.append(row, start, length).append('\n');
             rows++;
             if (flushEach) {
                 flush(playbackStarted, target);
@@ -274,12 +278,14 @@ public final class TickReplay {
     private static final class CsvInput implements AutoCloseable {
         private final Reader reader;
         private final char[] buffer = new char[16384];
-        private final StringBuilder value = new StringBuilder(128);
+        private final char[] splitRow = new char[MAX_LINE_LENGTH];
         private int position;
         private int limit;
         private boolean afterCarriageReturn;
         private long line = 1;
-        private String row;
+        private char[] row;
+        private int rowStart;
+        private int rowLength;
         private long timestamp;
         private long firstTimestamp;
         private long previousTimestamp;
@@ -287,7 +293,8 @@ public final class TickReplay {
         CsvInput(Path path) throws IOException {
             reader = Files.newBufferedReader(path, StandardCharsets.UTF_8);
             try {
-                String header = readLine(1);
+                int length = readLine(1);
+                String header = length < 0 ? null : new String(row, rowStart, length);
                 if (!HEADER.equals(header) && !("\uFEFF" + HEADER).equals(header)) {
                     throw lineError(1, "expected header " + HEADER);
                 }
@@ -302,13 +309,13 @@ public final class TickReplay {
         }
 
         boolean next() throws IOException {
-            row = readLine(line + 1);
-            if (row == null) {
+            rowLength = readLine(line + 1);
+            if (rowLength < 0) {
                 return false;
             }
             line++;
             previousTimestamp = timestamp;
-            timestamp = readTrade(row, line);
+            timestamp = readTrade(row, rowStart, rowStart + rowLength, line);
             if (line == 2) {
                 firstTimestamp = timestamp;
                 previousTimestamp = timestamp;
@@ -318,15 +325,21 @@ public final class TickReplay {
             return true;
         }
 
-        private String readLine(long number) throws IOException {
-            value.setLength(0);
+        /**
+         * Sets the current row slice, which is valid until the next call. Rows within a reader
+         * chunk stay in that chunk. Only a row crossing a read boundary uses the split buffer.
+         */
+        private int readLine(long number) throws IOException {
+            int copied = 0;
             while (true) {
                 if (position == limit) {
                     limit = reader.read(buffer);
                     position = 0;
                     if (limit < 0) {
                         limit = 0;
-                        return value.isEmpty() ? null : value.toString();
+                        row = splitRow;
+                        rowStart = 0;
+                        return copied == 0 ? -1 : copied;
                     }
                 }
                 if (afterCarriageReturn) {
@@ -340,13 +353,25 @@ public final class TickReplay {
                 while (position < limit && buffer[position] != '\n' && buffer[position] != '\r') {
                     position++;
                 }
-                if (value.length() + position - start > MAX_LINE_LENGTH) {
+                int length = position - start;
+                if (copied + length > MAX_LINE_LENGTH) {
                     throw lineError(number, "row exceeds " + MAX_LINE_LENGTH + " characters");
                 }
-                value.append(buffer, start, position - start);
-                if (position < limit) {
+                boolean terminated = position < limit;
+                if (terminated) {
                     afterCarriageReturn = buffer[position++] == '\r';
-                    return value.toString();
+                    if (copied == 0) {
+                        row = buffer;
+                        rowStart = start;
+                        return length;
+                    }
+                }
+                System.arraycopy(buffer, start, splitRow, copied, length);
+                copied += length;
+                if (terminated) {
+                    row = splitRow;
+                    rowStart = 0;
+                    return copied;
                 }
             }
         }
@@ -440,51 +465,63 @@ public final class TickReplay {
         }
     }
 
-    private static long readTrade(String row, long line) throws IOException {
-        int symbolStart = row.indexOf(',') + 1;
-        int priceStart = symbolStart == 0 ? 0 : row.indexOf(',', symbolStart) + 1;
-        int quantityStart = priceStart == 0 ? 0 : row.indexOf(',', priceStart) + 1;
-        if (quantityStart == 0 || row.indexOf(',', quantityStart) >= 0) {
+    private static long readTrade(char[] row, int start, int end, long line) throws IOException {
+        int symbolStart = commaOrEnd(row, start, end) + 1;
+        int priceStart = commaOrEnd(row, symbolStart, end) + 1;
+        int quantityStart = commaOrEnd(row, priceStart, end) + 1;
+        if (quantityStart > end || commaOrEnd(row, quantityStart, end) != end) {
             throw lineError(line, "expected four comma-separated fields");
         }
-        long timestamp = readInteger(row, 0, symbolStart - 1, line, "timestamp_ms");
+        long timestamp = readInteger(row, start, symbolStart - 1, line, "timestamp_ms");
         if (!validSymbol(row, symbolStart, priceStart - 1)) {
             throw lineError(line, "invalid symbol");
         }
         if (!positiveDecimal(row, priceStart, quantityStart - 1)) {
             throw lineError(line, "price must be a positive decimal");
         }
-        if (readInteger(row, quantityStart, row.length(), line, "quantity") == 0) {
+        if (readInteger(row, quantityStart, end, line, "quantity") == 0) {
             throw lineError(line, "quantity must be a positive integer");
         }
         return timestamp;
     }
 
-    private static boolean validSymbol(String row, int start, int end) {
+    private static int commaOrEnd(char[] row, int start, int end) {
+        for (int index = start; index < end; index++) {
+            if (row[index] == ',') return index;
+        }
+        return end;
+    }
+
+    private static boolean validSymbol(char[] row, int start, int end) {
         int length = end - start;
-        if (length < 1 || length > 64 || !asciiAlphanumeric(row.charAt(start))) {
+        if (length < 1 || length > 64) {
             return false;
         }
+        char first = row[start];
+        if (first >= SYMBOL_KIND.length || SYMBOL_KIND[first] != SYMBOL_ALPHANUMERIC) return false;
         for (int index = start + 1; index < end; index++) {
-            char symbol = row.charAt(index);
-            if (!asciiAlphanumeric(symbol) && symbol != '.' && symbol != '_' && symbol != ':'
-                    && symbol != '/' && symbol != '-') {
+            char symbol = row[index];
+            if (symbol >= SYMBOL_KIND.length || SYMBOL_KIND[symbol] == 0) {
                 return false;
             }
         }
         return true;
     }
 
-    private static boolean asciiAlphanumeric(char value) {
-        return (value >= '0' && value <= '9') || (value >= 'A' && value <= 'Z')
-                || (value >= 'a' && value <= 'z');
+    private static byte[] symbolKinds() {
+        byte[] kinds = new byte[128];
+        for (char c = '0'; c <= '9'; c++) kinds[c] = SYMBOL_ALPHANUMERIC;
+        for (char c = 'A'; c <= 'Z'; c++) kinds[c] = SYMBOL_ALPHANUMERIC;
+        for (char c = 'a'; c <= 'z'; c++) kinds[c] = SYMBOL_ALPHANUMERIC;
+        for (char c : "._:/-".toCharArray()) kinds[c] = SYMBOL_PUNCTUATION;
+        return kinds;
     }
 
-    private static boolean positiveDecimal(String row, int start, int end) {
+    private static boolean positiveDecimal(char[] row, int start, int end) {
         boolean decimal = false;
         boolean positive = false;
         for (int index = start; index < end; index++) {
-            char digit = row.charAt(index);
+            char digit = row[index];
             if (digit >= '0' && digit <= '9') {
                 positive |= digit != '0';
             } else if (digit == '.' && !decimal && index > start && index < end - 1) {
@@ -496,21 +533,27 @@ public final class TickReplay {
         return positive;
     }
 
-    private static long readInteger(String row, int start, int end, long line, String field) throws IOException {
+    private static long readInteger(char[] row, int start, int end, long line, String field) throws IOException {
         if (start == end) {
             throw lineError(line, field + " must be an unsigned decimal integer");
         }
+        long value = 0;
+        boolean overflow = false;
         for (int index = start; index < end; index++) {
-            char digit = row.charAt(index);
-            if (digit < '0' || digit > '9') {
+            int digit = row[index] - '0';
+            if (digit < 0 || digit > 9) {
                 throw lineError(line, field + " must be an unsigned decimal integer");
             }
+            if (value > Long.MAX_VALUE / 10 || (value == Long.MAX_VALUE / 10 && digit > Long.MAX_VALUE % 10)) {
+                overflow = true;
+            } else if (!overflow) {
+                value = value * 10 + digit;
+            }
         }
-        try {
-            return Long.parseLong(row, start, end, 10);
-        } catch (NumberFormatException error) {
+        if (overflow) {
             throw lineError(line, field + " exceeds the supported integer range");
         }
+        return value;
     }
 
     static long offsetNanos(long offsetMillis, BigDecimal speed) {

@@ -66,6 +66,15 @@ public final class TickReplayTest {
         }
         Result overflow = run(HEADER + "0,DEMO-A,1,1\n9223372036854775807,DEMO-A,1,1\n");
         check(overflow.status == 1 && overflow.err.contains("line 3: replay delay"), "delay overflow");
+        String integerLimits = HEADER + "0000009223372036854775807,X,1,9223372036854775807\n";
+        Result limits = run(integerLimits, "--speed", "max");
+        check(limits.status == 0 && limits.out.equals(integerLimits), "64-bit integer boundaries and leading zeros");
+        Result quantityOverflow = run(HEADER + "0,X,1,9223372036854775808\n", "--speed", "max");
+        check(quantityOverflow.status == 1 && quantityOverflow.err.contains("quantity exceeds"),
+                "out-of-range quantity");
+        Result invalidOverflow = run(HEADER + "92233720368547758080x,X,1,1\n", "--speed", "max");
+        check(invalidOverflow.status == 1 && invalidOverflow.err.contains("timestamp_ms must be an unsigned"),
+                "non-digit following overflowing prefix");
         Result badHeader = run("");
         check(badHeader.status == 1 && badHeader.err.contains("line 1: expected header"), "missing header");
         Result badSpeed = run(HEADER, "--speed", "0.0");
@@ -89,6 +98,9 @@ public final class TickReplayTest {
         Result splitBuffer = inspect(boundaryInput);
         check(splitBuffer.status == 0 && splitBuffer.out.contains("\"rows\":1801"),
                 "rows continue across input buffers");
+        Result splitReplay = run(boundaryInput, "--speed", "max");
+        check(splitReplay.status == 0 && splitReplay.out.equals(boundaryInput.replace("\r\n", "\n") + "\n"),
+                "replay copies split rows and an unterminated final row");
         String lineEndsAtBuffer = "0,X," + "1".repeat(4045) + ",1\r\n";
         // Place the CR at the end of the first 16 KiB reader chunk.
         int finalPriceDigits = 16384 - HEADER.length() - 4 * lineEndsAtBuffer.length() - 7;
@@ -97,6 +109,9 @@ public final class TickReplayTest {
         check(splitCrLf.status == 0 && splitCrLf.out.contains("\"rows\":6"), "CRLF across a buffer boundary");
         Result tooLong = inspect(HEADER + "1".repeat(50_000));
         check(tooLong.status == 1 && tooLong.err.contains("line 2: row exceeds"), "bounded record length");
+        String maxRow = "0,X," + "1".repeat(4090) + ",1";
+        Result maxLength = run(HEADER + maxRow, "--speed", "max");
+        check(maxLength.status == 0 && maxLength.out.equals(HEADER + maxRow + "\n"), "maximum row length at EOF");
         Result discard = run(HEADER + FIRST + SECOND, "--speed", "max", "--report", "--discard");
         check(discard.status == 0 && discard.out.isEmpty() && discard.err.contains("\"rows\":2")
                 && discard.err.contains("\"schedule_lag\":null,\"output_write\":null"), "dry-run report");
