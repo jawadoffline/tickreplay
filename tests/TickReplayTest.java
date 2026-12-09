@@ -6,6 +6,8 @@ import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 
 public final class TickReplayTest {
     private static final String HEADER = "timestamp_ms,symbol,price,quantity\n";
@@ -22,6 +24,28 @@ public final class TickReplayTest {
                 "BOM, tied timestamps and exact row preservation");
         Result paced = run(HEADER + FIRST + SECOND);
         check(paced.status == 0 && paced.out.equals(max.out), "default playback");
+        String third = "1760000000001,DEMO-A,123.45,1\n";
+        var grouped = new TracingOutput();
+        Result groupedResult = run(HEADER + FIRST + SECOND + third, grouped, "--report");
+        check(groupedResult.status == 0 && grouped.writes.equals(List.of(HEADER, FIRST + SECOND, third))
+                && groupedResult.err.contains("\"schema_version\":2")
+                && groupedResult.err.contains("\"flush_mode\":\"buffered\",\"output_flushes\":2"),
+                "paced replay flushes before the next timestamp and at EOF");
+        var immediate = new TracingOutput();
+        Result immediateResult = run(HEADER + FIRST + SECOND + third, immediate, "--report", "--flush-each");
+        check(immediateResult.status == 0 && immediate.writes.equals(List.of(HEADER, FIRST, SECOND, third))
+                && immediateResult.err.contains("\"flush_mode\":\"each\",\"output_flushes\":3"),
+                "flush-each writes each trade separately");
+        var unpaced = new TracingOutput();
+        Result unpacedResult = run(HEADER + FIRST + SECOND + third, unpaced, "--report", "--speed", "max");
+        check(unpacedResult.status == 0 && unpaced.writes.equals(List.of(HEADER, FIRST + SECOND + third)),
+                "unpaced batches can include more than one timestamp");
+        var large = new TracingOutput();
+        String largeBurst = FIRST.repeat(5000);
+        Result largeResult = run(HEADER + largeBurst, large, "--report");
+        check(largeResult.status == 0 && large.writes.size() > 2
+                && large.writes.stream().allMatch(chunk -> chunk.length() <= 64 * 1024 && chunk.endsWith("\n"))
+                && String.join("", large.writes).equals(HEADER + largeBurst), "large bursts split at line boundaries");
         Result headerOnly = run(HEADER.replace("\n", "\r\n"));
         check(headerOnly.status == 0 && headerOnly.out.equals(HEADER), "header-only CRLF recording");
 
@@ -85,16 +109,17 @@ public final class TickReplayTest {
                 }
                 delayed.write(bytes, offset, length);
             }
-        }, false, "--report", "--max-lag-ms", "1");
+        }, "--report", "--max-lag-ms", "1");
         check(lagged.status == 3 && delayed.toString(StandardCharsets.UTF_8).equals(HEADER + FIRST + SECOND)
                 && lagged.err.contains("\"rows_over_budget\":2")
+                && lagged.err.contains("\"output_flushes\":1")
                 && lagged.err.contains("\"schedule_lag\":{"), "budget failure reports after streaming all rows");
         Result brokenPipe = run(HEADER + FIRST, new OutputStream() {
             @Override
             public void write(int value) throws IOException {
                 throw new IOException("closed");
             }
-        }, false, "--report");
+        }, "--report");
         check(brokenPipe.status == 1 && brokenPipe.err.contains("could not write replay output"),
                 "closed consumer reports a write failure");
 
@@ -102,14 +127,22 @@ public final class TickReplayTest {
     }
 
     private static Result run(String input, String... options) throws Exception {
-        return run(input, new ByteArrayOutputStream(), false, options);
+        return run(input, new ByteArrayOutputStream(), options);
     }
 
     private static Result inspect(String input) throws Exception {
-        return run(input, new ByteArrayOutputStream(), true, "inspect");
+        return run(input, new ByteArrayOutputStream(), "inspect");
     }
 
-    private static Result run(String input, OutputStream output, boolean inspect, String... options) throws Exception {
+    private static Result run(String input, OutputStream output, String... options) throws Exception {
+        return run(input, new PrintStream(output), output, options);
+    }
+
+    private static Result run(String input, TracingOutput output, String... options) throws Exception {
+        return run(input, output, OutputStream.nullOutputStream(), options);
+    }
+
+    private static Result run(String input, PrintStream stream, OutputStream output, String... options) throws Exception {
         Path file = Files.createTempFile("tickreplay-test-", ".csv");
         try {
             Files.writeString(file, input);
@@ -118,7 +151,7 @@ public final class TickReplayTest {
             args[options.length] = file.toString();
 
             var err = new ByteArrayOutputStream();
-            int status = TickReplay.run(args, new PrintStream(output), new PrintStream(err));
+            int status = TickReplay.run(args, stream, new PrintStream(err));
             String stdout = output instanceof ByteArrayOutputStream bytes ? bytes.toString(StandardCharsets.UTF_8) : "";
             return new Result(status, stdout, err.toString(StandardCharsets.UTF_8));
         } finally {
@@ -133,4 +166,17 @@ public final class TickReplayTest {
     }
 
     private record Result(int status, String out, String err) {}
+
+    private static final class TracingOutput extends PrintStream {
+        final List<String> writes = new ArrayList<>();
+
+        TracingOutput() {
+            super(OutputStream.nullOutputStream());
+        }
+
+        @Override
+        public void print(String value) {
+            writes.add(value);
+        }
+    }
 }

@@ -14,13 +14,15 @@ java TickReplay.java --speed max examples/trades.csv
 
 The default uses the recorded timing. `4` plays four times as fast, `0.5` plays at half speed, and `max` removes intentional delays. The sample contains synthetic trades with a burst, a shared timestamp, and a pause.
 
-TickReplay writes the CSV header and trades to standard output, flushing each line. Pipe the stream to a consumer that reads the same schema from standard input.
+TickReplay writes the CSV header and trades to standard output. It buffers up to 64 KiB of trade rows to reduce pipe writes. Paced replay flushes each timestamp group before waiting for the next one. Unpaced replay can batch rows across timestamps. Both modes flush the final batch at EOF. Use `--flush-each` to flush every trade as soon as it is processed.
+
+Pipe the stream to a consumer that reads the same schema from standard input.
 
 ```sh
 java TickReplay.java --speed 2 examples/trades.csv | your-consumer
 ```
 
-The first trade is emitted immediately after opening and validating the input. Later trades are scheduled relative to that first trade using a monotonic clock. A slow consumer or OS scheduling can delay delivery. Equal timestamps keep their input order in every mode.
+Playback starts as soon as the first trade has been validated and the header has been written. Later trades are scheduled relative to that start using a monotonic clock. A slow consumer or OS scheduling can delay delivery. Equal timestamps keep their input order in every mode.
 
 ## Investigate a replay that falls behind
 
@@ -53,11 +55,12 @@ The first trade is emitted immediately after opening and validating the input. L
 | Field | Meaning |
 | --- | --- |
 | `rows`, `elapsed_ns` | Trades processed and replay wall time from the start of the scan to the end of the last write. |
-| `schedule_lag` | How far each trade's completed write ran past its scheduled time. With `--discard`, this samples immediately after waiting. Unpaced playback reports `null`. |
-| `output_write` | Time spent writing and flushing each trade to standard output. The timed region includes library and OS buffering effects. With `--discard`, this reports `null`. |
+| `flush_mode`, `output_flushes` | Output policy and number of trade batches flushed. The CSV header is excluded. |
+| `schedule_lag` | Delay past the scheduled time, counted once per trade at its batch's flush completion. With `--discard`, this samples immediately after waiting. Unpaced playback reports `null`. |
+| `output_write` | Time spent writing and flushing one batch to standard output, including library and OS buffering effects. With `--discard`, this reports `null`. |
 | `lag_budget_ns`, `rows_over_budget` | The configured lag ceiling and the exact count of trades above it. Both report `null` when no ceiling is configured. |
 
-Each measured distribution reports approximate p95 and p99 upper bounds, an exact maximum, and the first CSV line at that maximum. Units are nanoseconds. The histogram uses fixed power-of-two buckets, so a percentile upper bound can be almost twice the actual sample. A replay with zero trades has null samples.
+Replay reports use schema version 2. Each distribution reports approximate p95 and p99 upper bounds, an exact maximum, and the first CSV line of the batch at that maximum. Units are nanoseconds. The histogram uses fixed power-of-two buckets, so a percentile upper bound can be almost twice the actual sample. A replay with zero trades has null samples. The `inspect` report still uses schema version 1.
 
 Exit status is **0** for success, **1** for input or output failure, **2** for invalid arguments, and **3** when a complete paced replay exceeds its configured lag budget on any trade. The budget checks replay timing even when an individual delayed trade eventually succeeds. For a consumer that can stop reading entirely, set a wall-clock timeout in the runner that starts the pipeline.
 

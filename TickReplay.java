@@ -14,9 +14,10 @@ public final class TickReplay {
     private static final String HEADER = "timestamp_ms,symbol,price,quantity";
     private static final String USAGE = """
             Usage: java TickReplay.java [--speed <multiplier|max>] [--report]
-                                        [--discard] [--max-lag-ms <integer>] <trades.csv>
+                                        [--flush-each] [--discard] [--max-lag-ms <integer>] <trades.csv>
                    java TickReplay.java inspect <trades.csv>""";
     private static final int MAX_LINE_LENGTH = 4096;
+    private static final int OUTPUT_BATCH_SIZE = 64 * 1024;
     private static final Pattern INTEGER = Pattern.compile("[0-9]+");
     private static final Pattern SPEED = Pattern.compile("[0-9]{1,9}(?:\\.[0-9]{1,9})?");
     private static final Pattern SYMBOL = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}");
@@ -77,6 +78,7 @@ public final class TickReplay {
         BigDecimal speed = BigDecimal.ONE;
         boolean report = false;
         boolean discard = false;
+        boolean flushEach = false;
         long budgetNanos = -1;
         Path path = null;
         for (int index = 0; index < args.length; index++) {
@@ -85,6 +87,7 @@ public final class TickReplay {
                 case "--speed" -> speed = parseSpeed(optionValue(args, ++index, arg));
                 case "--report" -> report = true;
                 case "--discard" -> discard = true;
+                case "--flush-each" -> flushEach = true;
                 case "--max-lag-ms" -> budgetNanos = parseBudget(optionValue(args, ++index, arg));
                 default -> {
                     if (arg.startsWith("-") || path != null) {
@@ -100,7 +103,7 @@ public final class TickReplay {
         if (speed == null && budgetNanos >= 0) {
             throw new IllegalArgumentException("--max-lag-ms requires paced replay");
         }
-        return new Settings(path, speed, report, discard, budgetNanos);
+        return new Settings(path, speed, report, discard, flushEach, budgetNanos);
     }
 
     private static String optionValue(String[] args, int index, String option) {
@@ -136,33 +139,92 @@ public final class TickReplay {
         BigDecimal speed = settings.speed();
         long startedAt = 0;
         long target = 0;
-        while (input.next()) {
-            if (input.line == 2) {
+        var batch = new OutputBatch(output, settings, stats);
+        try {
+            while (input.next()) {
+                if (input.line == 2) {
+                    if (!settings.discard()) {
+                        writeLine(output, HEADER);
+                    }
+                    if (speed != null) {
+                        startedAt = System.nanoTime();
+                    }
+                }
+                if (speed != null && input.timestamp != input.previousTimestamp) {
+                    batch.flush(startedAt, target);
+                    try {
+                        target = offsetNanos(input.timestamp - input.firstTimestamp, speed);
+                    } catch (ArithmeticException error) {
+                        throw lineError(input.line, "replay delay is out of range at this speed");
+                    }
+                    waitUntil(startedAt, target);
+                }
                 if (!settings.discard()) {
-                    writeLine(output, HEADER);
+                    batch.add(input.row, input.line, startedAt, target);
+                } else if (stats != null) {
+                    stats.recordTrades(input.line, 1, startedAt, target, System.nanoTime());
                 }
-                if (speed != null) {
-                    startedAt = System.nanoTime();
-                }
             }
-            if (speed != null && input.timestamp != input.previousTimestamp) {
-                try {
-                    target = offsetNanos(input.timestamp - input.firstTimestamp, speed);
-                } catch (ArithmeticException error) {
-                    throw lineError(input.line, "replay delay is out of range at this speed");
-                }
-                waitUntil(startedAt, target);
+        } catch (IOException failure) {
+            // Preserve the valid prefix of the CSV if a subsequent input row fails.
+            try {
+                batch.flush(startedAt, target);
+            } catch (IOException flushFailure) {
+                failure.addSuppressed(flushFailure);
             }
-            long writeStarted = stats != null && !settings.discard() ? System.nanoTime() : 0;
-            if (!settings.discard()) {
-                writeLine(output, input.row);
-            }
-            if (stats != null) {
-                stats.record(input.line, startedAt, target, writeStarted);
-            }
+            throw failure;
         }
+        batch.flush(startedAt, target);
         if (input.line == 1 && !settings.discard()) {
             writeLine(output, HEADER);
+        }
+    }
+
+    private static final class OutputBatch {
+        private final PrintStream output;
+        private final ReplayStats stats;
+        private final boolean flushEach;
+        private final StringBuilder pending;
+        private long firstLine;
+        private int rows;
+
+        OutputBatch(PrintStream output, Settings settings, ReplayStats stats) {
+            this.output = output;
+            this.stats = stats;
+            this.flushEach = settings.flushEach();
+            this.pending = new StringBuilder(settings.discard() ? 0 : flushEach ? 128 : OUTPUT_BATCH_SIZE);
+        }
+
+        void add(String row, long line, long playbackStarted, long target) throws IOException {
+            // Validated rows are ASCII, so the character limit also bounds bytes on stdout.
+            if (pending.length() + row.length() + 1 > OUTPUT_BATCH_SIZE) {
+                flush(playbackStarted, target);
+            }
+            if (rows == 0) {
+                firstLine = line;
+            }
+            pending.append(row).append('\n');
+            rows++;
+            if (flushEach) {
+                flush(playbackStarted, target);
+            }
+        }
+
+        void flush(long playbackStarted, long target) throws IOException {
+            if (rows == 0) {
+                return;
+            }
+            String text = pending.toString();
+            int emitted = rows;
+            // Clear before writing so a failed write is never retried on an unknown partial prefix.
+            pending.setLength(0);
+            rows = 0;
+            long writeStarted = stats == null ? 0 : System.nanoTime();
+            write(output, text);
+            if (stats != null) {
+                long finished = System.nanoTime();
+                stats.recordFlush(firstLine, emitted, playbackStarted, target, writeStarted, finished);
+            }
         }
     }
 
@@ -308,27 +370,32 @@ public final class TickReplay {
             this.settings = settings;
         }
 
-        void record(long line, long playbackStarted, long target, long writeStarted) {
-            long finished = System.nanoTime();
-            rows++;
-            if (!settings.discard()) {
-                writes.record(finished - writeStarted, line);
-            }
+        void recordFlush(long firstLine, int emitted, long playbackStarted, long target,
+                         long writeStarted, long finished) {
+            writes.record(finished - writeStarted, firstLine, 1);
+            recordTrades(firstLine, emitted, playbackStarted, target, finished);
+        }
+
+        void recordTrades(long firstLine, int emitted, long playbackStarted, long target, long finished) {
+            rows += emitted;
             if (settings.speed() != null) {
                 long delay = Math.max(0, finished - playbackStarted - target);
-                lag.record(delay, line);
+                lag.record(delay, firstLine, emitted);
                 if (settings.budgetNanos() >= 0 && delay > settings.budgetNanos()) {
-                    overBudget++;
+                    overBudget += emitted;
                 }
             }
         }
 
         String json() {
             String speed = settings.speed() == null ? "max" : settings.speed().toPlainString();
+            String flushMode = settings.discard() ? "discard" : settings.flushEach() ? "each" : "buffered";
             return """
-                    {"schema_version":1,"rows":%d,"speed":"%s","discard":%s,"elapsed_ns":%d,\
+                    {"schema_version":2,"rows":%d,"speed":"%s","discard":%s,"elapsed_ns":%d,\
+                    "flush_mode":"%s","output_flushes":%d,\
                     "lag_budget_ns":%s,"rows_over_budget":%s,"schedule_lag":%s,"output_write":%s}"""
                     .formatted(rows, speed, settings.discard(), System.nanoTime() - startedAt,
+                            flushMode, writes.count,
                             settings.budgetNanos() < 0 ? "null" : settings.budgetNanos(),
                             settings.budgetNanos() < 0 ? "null" : overBudget,
                             settings.speed() == null ? "null" : lag.json(),
@@ -342,12 +409,13 @@ public final class TickReplay {
         private long max;
         private long maxLine;
 
-        void record(long value, long line) {
-            buckets[64 - Long.numberOfLeadingZeros(value)]++;
-            if (count++ == 0 || value > max) {
+        void record(long value, long line, int samples) {
+            buckets[64 - Long.numberOfLeadingZeros(value)] += samples;
+            if (count == 0 || value > max) {
                 max = value;
                 maxLine = line;
             }
+            count += samples;
         }
 
         private long percentile(int percent) {
@@ -442,7 +510,11 @@ public final class TickReplay {
     }
 
     private static void writeLine(PrintStream output, String row) throws IOException {
-        output.print(row + "\n");
+        write(output, row + "\n");
+    }
+
+    private static void write(PrintStream output, String text) throws IOException {
+        output.print(text);
         if (output.checkError()) {
             throw new IOException("could not write replay output");
         }
@@ -452,7 +524,8 @@ public final class TickReplay {
         return new IOException("line " + line + ": " + message);
     }
 
-    private record Settings(Path path, BigDecimal speed, boolean report, boolean discard, long budgetNanos) {
+    private record Settings(Path path, BigDecimal speed, boolean report, boolean discard, boolean flushEach,
+                            long budgetNanos) {
         boolean instrumented() {
             return report || budgetNanos >= 0;
         }
