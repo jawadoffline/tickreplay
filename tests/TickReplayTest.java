@@ -1,4 +1,6 @@
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
 import java.io.PrintStream;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
@@ -36,11 +38,78 @@ public final class TickReplayTest {
         Result badSpeed = run(HEADER, "--speed", "0.0");
         check(badSpeed.status == 2 && badSpeed.out.isEmpty()
                 && badSpeed.err.contains("positive decimal multiplier"), "zero speed");
+        check(run(HEADER + FIRST, "--speed", "max", "--max-lag-ms", "5").status == 2,
+                "unpaced playback has no lag budget");
+        Result inspect = inspect(HEADER + "0,DEMO-A,1,1\r\n"
+                + "5,DEMO-A,1,1\r\n5,DEMO-A,1,1\r\n1000,DEMO-A,1,1");
+        check(inspect.status == 0 && inspect.err.isEmpty() && inspect.out.equals(
+                """
+                {"schema_version":1,"rows":4,"first_timestamp_ms":0,"last_timestamp_ms":1000,\
+                "span_ms":1000,"adjacent_timestamp_ties":1,"longest_gap_ms":995,"longest_gap_ends_at_line":5,\
+                "peak_1s_rows":3,"peak_1s_window_offset_ms":0}
+                """), "recording profile includes burst, tie and gap location");
+        Result emptyInspect = inspect(HEADER);
+        check(emptyInspect.status == 0 && emptyInspect.out.contains("\"first_timestamp_ms\":null"),
+                "empty profile has no first timestamp");
+        String boundaryRow = "0,X,1,1\r\n";
+        String boundaryInput = HEADER + boundaryRow.repeat(1800) + "0,X,2,1";
+        Result splitBuffer = inspect(boundaryInput);
+        check(splitBuffer.status == 0 && splitBuffer.out.contains("\"rows\":1801"),
+                "rows continue across input buffers");
+        String lineEndsAtBuffer = "0,X," + "1".repeat(4045) + ",1\r\n";
+        // Place the CR at the end of the first 16 KiB reader chunk.
+        int finalPriceDigits = 16384 - HEADER.length() - 4 * lineEndsAtBuffer.length() - 7;
+        Result splitCrLf = inspect(HEADER + lineEndsAtBuffer.repeat(4)
+                + "0,X," + "1".repeat(finalPriceDigits) + ",1\r\n0,X,1,1");
+        check(splitCrLf.status == 0 && splitCrLf.out.contains("\"rows\":6"), "CRLF across a buffer boundary");
+        Result tooLong = inspect(HEADER + "1".repeat(50_000));
+        check(tooLong.status == 1 && tooLong.err.contains("line 2: row exceeds"), "bounded record length");
+        Result discard = run(HEADER + FIRST + SECOND, "--speed", "max", "--report", "--discard");
+        check(discard.status == 0 && discard.out.isEmpty() && discard.err.contains("\"rows\":2")
+                && discard.err.contains("\"schedule_lag\":null,\"output_write\":null"), "dry-run report");
+
+        var delayed = new ByteArrayOutputStream();
+        Result lagged = run(HEADER + FIRST + SECOND, new OutputStream() {
+            @Override
+            public void write(int value) {
+                delayed.write(value);
+            }
+
+            @Override
+            public void write(byte[] bytes, int offset, int length) throws IOException {
+                try {
+                    Thread.sleep(30);
+                } catch (InterruptedException error) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException(error);
+                }
+                delayed.write(bytes, offset, length);
+            }
+        }, false, "--report", "--max-lag-ms", "1");
+        check(lagged.status == 3 && delayed.toString(StandardCharsets.UTF_8).equals(HEADER + FIRST + SECOND)
+                && lagged.err.contains("\"rows_over_budget\":2")
+                && lagged.err.contains("\"schedule_lag\":{"), "budget failure reports after streaming all rows");
+        Result brokenPipe = run(HEADER + FIRST, new OutputStream() {
+            @Override
+            public void write(int value) throws IOException {
+                throw new IOException("closed");
+            }
+        }, false, "--report");
+        check(brokenPipe.status == 1 && brokenPipe.err.contains("could not write replay output"),
+                "closed consumer reports a write failure");
 
         System.out.println("All TickReplay checks passed.");
     }
 
     private static Result run(String input, String... options) throws Exception {
+        return run(input, new ByteArrayOutputStream(), false, options);
+    }
+
+    private static Result inspect(String input) throws Exception {
+        return run(input, new ByteArrayOutputStream(), true, "inspect");
+    }
+
+    private static Result run(String input, OutputStream output, boolean inspect, String... options) throws Exception {
         Path file = Files.createTempFile("tickreplay-test-", ".csv");
         try {
             Files.writeString(file, input);
@@ -48,10 +117,10 @@ public final class TickReplayTest {
             System.arraycopy(options, 0, args, 0, options.length);
             args[options.length] = file.toString();
 
-            var out = new ByteArrayOutputStream();
             var err = new ByteArrayOutputStream();
-            int status = TickReplay.run(args, new PrintStream(out), new PrintStream(err));
-            return new Result(status, out.toString(StandardCharsets.UTF_8), err.toString(StandardCharsets.UTF_8));
+            int status = TickReplay.run(args, new PrintStream(output), new PrintStream(err));
+            String stdout = output instanceof ByteArrayOutputStream bytes ? bytes.toString(StandardCharsets.UTF_8) : "";
+            return new Result(status, stdout, err.toString(StandardCharsets.UTF_8));
         } finally {
             Files.delete(file);
         }

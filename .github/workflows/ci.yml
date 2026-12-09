@@ -1,0 +1,31 @@
+name: Java checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Compile
+        run: javac -Xlint:all -Werror -d build TickReplay.java tests/TickReplayTest.java tests/ReplayLoadTest.java
+      - name: Behavior and failure handling
+        run: java -cp build TickReplayTest
+      - name: Bounded-heap replay
+        run: java -Xmx32m -cp build ReplayLoadTest

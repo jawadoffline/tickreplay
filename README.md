@@ -1,6 +1,6 @@
 # TickReplay
 
-Replay a trade CSV as a timed stream from your terminal. Use the same input to reproduce a burst, test a consumer after a quiet period, or demo a market-data application offline.
+Inspect and replay market-data recordings to reproduce timing failures in a local application or CI. Use the same recording to find a burst or quiet period, compare playback with and without a consumer, and fail a build when replay falls behind a timing budget.
 
 ## Quick start
 
@@ -22,6 +22,45 @@ java TickReplay.java --speed 2 examples/trades.csv | your-consumer
 
 The first trade is emitted immediately after opening and validating the input. Later trades are scheduled relative to that first trade using a monotonic clock. A slow consumer or OS scheduling can delay delivery. Equal timestamps keep their input order in every mode.
 
+## Investigate a replay that falls behind
+
+1. **Inspect the recording.** This scans and validates every row without waiting for event timestamps. It prints a JSON summary with the time range, adjacent timestamp ties, the longest gap and its ending CSV line, and the busiest fixed one-second window measured from the first trade.
+
+   ```sh
+   java TickReplay.java inspect examples/trades.csv
+   ```
+
+2. **Measure the replay without the output path.** The report goes to standard error. Use `--speed max` for a scan-throughput baseline or the incident's playback speed to measure scheduling overhead under the same timing.
+
+   ```sh
+   java TickReplay.java --discard --report --speed 4 examples/trades.csv
+   ```
+
+3. **Run the same input and speed with the application attached.** Use a consumer that reads this CSV schema from standard input. The example uses Bash to preserve the producer's exit status as well as the consumer's.
+
+   ```bash
+   set -o pipefail
+   java TickReplay.java --report --speed 4 --max-lag-ms 25 examples/trades.csv \
+     2> replay-report.json | your-consumer
+   ```
+
+   Compare `schedule_lag` across both runs. If lag grows only with the consumer attached and `output_write` grows too, the writer is spending more time in the output path. Read `max_at_line` to locate the worst sample in the recording. Use application-side timestamps or a profiler to measure processing after the consumer has read the row.
+
+### Reports and exit status
+
+`--report` emits one JSON object to standard error after a complete replay. An input or output failure produces a diagnostic instead of a report.
+
+| Field | Meaning |
+| --- | --- |
+| `rows`, `elapsed_ns` | Trades processed and replay wall time from the start of the scan to the end of the last write. |
+| `schedule_lag` | How far each trade's completed write ran past its scheduled time. With `--discard`, this samples immediately after waiting. Unpaced playback reports `null`. |
+| `output_write` | Time spent writing and flushing each trade to standard output. The timed region includes library and OS buffering effects. With `--discard`, this reports `null`. |
+| `lag_budget_ns`, `rows_over_budget` | The configured lag ceiling and the exact count of trades above it. Both report `null` when no ceiling is configured. |
+
+Each measured distribution reports approximate p95 and p99 upper bounds, an exact maximum, and the first CSV line at that maximum. Units are nanoseconds. The histogram uses fixed power-of-two buckets, so a percentile upper bound can be almost twice the actual sample. A replay with zero trades has null samples.
+
+Exit status is **0** for success, **1** for input or output failure, **2** for invalid arguments, and **3** when a complete paced replay exceeds its configured lag budget on any trade. The budget checks replay timing even when an individual delayed trade eventually succeeds. For a consumer that can stop reading entirely, set a wall-clock timeout in the runner that starts the pipeline.
+
 ## Input format
 
 ```csv
@@ -30,20 +69,27 @@ timestamp_ms,symbol,price,quantity
 1760000000100,DEMO-B,55.10,4
 ```
 
-- UTF-8 with the exact header shown above. The four fields use literal commas with no quoting, spaces, or blank rows.
+- UTF-8 with the exact header shown above. The four fields use literal commas with no quoting, spaces, or blank rows. Each line can contain up to 4,096 characters.
 - Use nonnegative integer timestamps in milliseconds, ordered from earliest to latest. The gaps drive playback and the timestamp values pass through unchanged.
 - Symbols begin with a letter or digit and may contain ASCII letters, digits, dots, underscores, colons, slashes, or hyphens, up to 64 characters.
 - Prices use positive plain decimals. Quantities use positive integers. Both timestamps and quantities fit in a signed 64-bit integer.
 - Speed multipliers use up to nine digits before and after the optional decimal point.
 
-Rows are validated as they are read. If a row is invalid, TickReplay reports the line number to standard error and exits with status 1. Trades already delivered stay delivered. For a preflight check, run with `--speed max` and discard standard output. Usage errors exit with status 2.
+Rows are validated as they are read. If a row is invalid, TickReplay reports its line number to standard error. Trades already delivered stay delivered. Run `inspect` before attaching a consumer if you want the entire file validated first. TickReplay reads one row at a time with bounded input buffers and fixed-size statistics.
 
-## Run the checks
+## Build and test
 
 ```sh
-javac -Xlint:all -d build TickReplay.java tests/TickReplayTest.java
-java -cp build TickReplayTest
+javac -Xlint:all -Werror -d build/classes TickReplay.java
+jar --create --file build/tickreplay.jar --main-class TickReplay -C build/classes . -C . LICENSE
+java -jar build/tickreplay.jar inspect examples/trades.csv
+
+javac -Xlint:all -Werror -d build/tests TickReplay.java tests/TickReplayTest.java tests/ReplayLoadTest.java
+java -cp build/tests TickReplayTest
+java -Xmx32m -cp build/tests ReplayLoadTest
 ```
+
+The load check creates a synthetic million-row recording, scans it, and verifies that a replay emits every row under a 32 MiB Java heap cap. GitHub Actions runs the checks on Linux and Windows.
 
 ## License
 
