@@ -55,6 +55,15 @@ public final class TickReplayTest {
         Result malformed = run(HEADER + "0,DEMO-A,0,1\n", "--speed", "max");
         check(malformed.status == 1 && malformed.out.isEmpty()
                 && malformed.err.contains("line 2: price"), "invalid first row");
+        String maxSymbol = "x" + "A".repeat(63);
+        String validSymbols = HEADER + "0,9.a_Z:/-1,1,1\n0," + maxSymbol + ",1,1\n";
+        Result symbolCheck = run(validSymbols, "--speed", "max");
+        check(symbolCheck.status == 0 && symbolCheck.out.equals(validSymbols), "accepted symbol alphabet and length");
+        for (String invalid : new String[]{"", ".SYM", "SYM#", "A\u00E9", maxSymbol + "0"}) {
+            Result invalidSymbol = run(HEADER + "0," + invalid + ",1,1\n", "--speed", "max");
+            check(invalidSymbol.status == 1 && invalidSymbol.err.contains("line 2: invalid symbol"),
+                    "invalid symbol: " + invalid);
+        }
         Result overflow = run(HEADER + "0,DEMO-A,1,1\n9223372036854775807,DEMO-A,1,1\n");
         check(overflow.status == 1 && overflow.err.contains("line 3: replay delay"), "delay overflow");
         Result badHeader = run("");

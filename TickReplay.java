@@ -20,7 +20,6 @@ public final class TickReplay {
     private static final int OUTPUT_BATCH_SIZE = 64 * 1024;
     private static final Pattern INTEGER = Pattern.compile("[0-9]+");
     private static final Pattern SPEED = Pattern.compile("[0-9]{1,9}(?:\\.[0-9]{1,9})?");
-    private static final Pattern SYMBOL = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}");
 
     public static void main(String[] args) {
         int status = run(args, System.out, System.err);
@@ -449,7 +448,7 @@ public final class TickReplay {
             throw lineError(line, "expected four comma-separated fields");
         }
         long timestamp = readInteger(row, 0, symbolStart - 1, line, "timestamp_ms");
-        if (!SYMBOL.matcher(row).region(symbolStart, priceStart - 1).matches()) {
+        if (!validSymbol(row, symbolStart, priceStart - 1)) {
             throw lineError(line, "invalid symbol");
         }
         if (!positiveDecimal(row, priceStart, quantityStart - 1)) {
@@ -459,6 +458,26 @@ public final class TickReplay {
             throw lineError(line, "quantity must be a positive integer");
         }
         return timestamp;
+    }
+
+    private static boolean validSymbol(String row, int start, int end) {
+        int length = end - start;
+        if (length < 1 || length > 64 || !asciiAlphanumeric(row.charAt(start))) {
+            return false;
+        }
+        for (int index = start + 1; index < end; index++) {
+            char symbol = row.charAt(index);
+            if (!asciiAlphanumeric(symbol) && symbol != '.' && symbol != '_' && symbol != ':'
+                    && symbol != '/' && symbol != '-') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean asciiAlphanumeric(char value) {
+        return (value >= '0' && value <= '9') || (value >= 'A' && value <= 'Z')
+                || (value >= 'a' && value <= 'z');
     }
 
     private static boolean positiveDecimal(String row, int start, int end) {
